@@ -1,9 +1,12 @@
-use std::path::PathBuf;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
+use rustix::fs::{open, openat2, Mode, OFlags, ResolveFlags};
 use serde::Serialize;
 use teloxide::{
+    payloads::SendDocumentSetters,
     requests::{Request, Requester},
     types::{ChatId, InputFile, MessageId, Recipient},
     Bot, RequestError,
@@ -15,7 +18,7 @@ use tracing::log;
 
 use super::bot::ROUND_ROBIN_BOT;
 use crate::config::CONFIG;
-use crate::core::errors::FileError;
+use crate::core::errors::{telegram_error_kind, FileError};
 
 /// Number of retries after the first attempt (so up to `MAX_RETRIES + 1` attempts in total).
 const MAX_RETRIES: u32 = 3;
@@ -97,7 +100,7 @@ impl SpooledData {
 async fn retry_request<F, Fut, T>(
     timeout: Duration,
     what: &str,
-    retry_network: fn(&telegram_reqwest::Error) -> bool,
+    retry_network: fn(&reqwest::Error) -> bool,
     f: F,
 ) -> Result<T, FileError>
 where
@@ -138,15 +141,15 @@ where
     }
 }
 
-fn never_retry(_: &telegram_reqwest::Error) -> bool {
+fn never_retry(_: &reqwest::Error) -> bool {
     false
 }
 
-fn only_connect(e: &telegram_reqwest::Error) -> bool {
+fn only_connect(e: &reqwest::Error) -> bool {
     e.is_connect()
 }
 
-fn not_timeout(e: &telegram_reqwest::Error) -> bool {
+fn not_timeout(e: &reqwest::Error) -> bool {
     !e.is_timeout()
 }
 
@@ -159,7 +162,7 @@ mod dependency_boundary_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let error = telegram_reqwest::Client::builder()
+        let error = reqwest::Client::builder()
             .no_proxy()
             .build()
             .unwrap()
@@ -172,7 +175,7 @@ mod dependency_boundary_tests {
     }
 
     #[tokio::test]
-    async fn teloxide_network_errors_keep_retry_policy_across_reqwest_versions() {
+    async fn teloxide_network_errors_follow_retry_policy() {
         let error = connect_error().await;
         let calls = AtomicUsize::new(0);
         let result = retry_request(Duration::from_secs(5), "upload", never_retry, || {
@@ -200,7 +203,7 @@ mod dependency_boundary_tests {
     async fn telegram_response_timeouts_are_not_retryable() {
         // Keep a local socket listening, without replying to HTTP requests.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let error = telegram_reqwest::Client::builder()
+        let error = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_millis(50))
             .build()
@@ -241,7 +244,7 @@ pub async fn upload_file(
                 (None, None) => unreachable!(),
             }
             .file_name(filename.clone());
-            let mut request = bot.send_document(ChatId(chat_id), document);
+            let mut request = bot.send_document(document).chat_id(ChatId(chat_id));
             request.caption = caption.clone();
             request.send()
         },
@@ -269,12 +272,65 @@ fn schedule_temp_message_deletion(bot: Bot, message_id: MessageId) {
             .await
         {
             log::warn!(
-                "Failed to delete temporary message {}: {}",
-                message_id.0,
-                err
+                "Failed to delete temporary message: {}",
+                telegram_error_kind(&err)
             );
         }
     });
+}
+
+fn open_bot_api_file(root: &Path, path: &Path) -> Result<(std::fs::File, u64), FileError> {
+    let invalid_path = || FileError::TelegramApi("invalid_file_path");
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid_path());
+    }
+
+    let canonical_root = root.canonicalize()?;
+    if canonical_root.parent().is_none() {
+        return Err(invalid_path());
+    }
+
+    // Allow the configured mount alias or its canonical path, but no other prefix.
+    let relative_path = path
+        .strip_prefix(root)
+        .or_else(|_| path.strip_prefix(&canonical_root))
+        .map_err(|_| invalid_path())?;
+    if relative_path.as_os_str().is_empty() || !path.canonicalize()?.starts_with(&canonical_root) {
+        return Err(invalid_path());
+    }
+
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+    let fs_root = open("/", dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let root = openat2(
+        fs_root,
+        canonical_root
+            .strip_prefix("/")
+            .map_err(|_| invalid_path())?,
+        dir_flags,
+        Mode::empty(),
+        resolve,
+    )
+    .map_err(io::Error::from)?;
+    // Anchor the open to the directory FD so a symlink swap after canonicalize cannot escape.
+    // NONBLOCK also prevents a FIFO from hanging the open before we check its type.
+    let fd = openat2(
+        root,
+        relative_path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
+        Mode::empty(),
+        resolve,
+    )
+    .map_err(|err| match err {
+        rustix::io::Errno::LOOP | rustix::io::Errno::XDEV => invalid_path(),
+        _ => FileError::Io(err.into()),
+    })?;
+    let file = std::fs::File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid_path());
+    }
+    Ok((file, metadata.len()))
 }
 
 /// Returns the opened file and its size, or `None` if the message has no document.
@@ -282,6 +338,10 @@ pub async fn download_file(
     chat_id: i64,
     message_id: i32,
 ) -> Result<Option<(File, u64)>, FileError> {
+    if !CONFIG.allows_download_from(chat_id) {
+        return Err(FileError::ForbiddenChat);
+    }
+
     // file_id is bound to the bot that saw the message, so use one bot for the whole operation.
     let bot = ROUND_ROBIN_BOT.get_bot();
 
@@ -309,7 +369,7 @@ pub async fn download_file(
     };
 
     let mut retried_open = false;
-    let file = loop {
+    loop {
         let path = retry_request(
             Duration::from_secs(CONFIG.get_file_timeout_secs),
             "get_file",
@@ -319,17 +379,61 @@ pub async fn download_file(
         .await?
         .path;
 
-        match File::open(path).await {
-            Ok(file) => break file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !retried_open => {
+        let opened = tokio::task::spawn_blocking(move || {
+            open_bot_api_file(&CONFIG.bot_api_data_dir, Path::new(&path))
+        })
+        .await
+        .map_err(io::Error::other)?;
+        match opened {
+            Ok((file, len)) => return Ok(Some((File::from_std(file), len))),
+            Err(FileError::Io(err)) if err.kind() == io::ErrorKind::NotFound && !retried_open => {
                 // Cleanup may have unlinked the cached file after getFile returned.
                 retried_open = true;
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         }
-    };
-    let len = file.metadata().await?.len();
-    Ok(Some((file, len)))
+    }
+}
+
+#[cfg(test)]
+mod local_file_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn opens_only_regular_files_within_the_bot_api_root() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("bot-api");
+        let sibling = sandbox.path().join("bot-api-other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let local = root.join("local");
+        let outside = sibling.join("outside");
+        std::fs::write(&local, b"abc").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        symlink(&sibling, root.join("escape")).unwrap();
+        symlink(&local, root.join("symlink")).unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+
+        assert_eq!(open_bot_api_file(&root, &local).unwrap().1, 3);
+        for path in [
+            PathBuf::from("local"),
+            outside,
+            root.join("../bot-api-other/outside"),
+            root.join("escape/outside"),
+            root.join("symlink"),
+            root.join("directory"),
+        ] {
+            assert!(matches!(
+                open_bot_api_file(&root, &path),
+                Err(FileError::TelegramApi("invalid_file_path"))
+            ));
+        }
+        assert!(matches!(
+            open_bot_api_file(&root, &root.join("missing")),
+            Err(FileError::Io(err)) if err.kind() == io::ErrorKind::NotFound
+        ));
+    }
 }
 
 #[derive(Debug, Default)]

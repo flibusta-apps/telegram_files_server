@@ -1,5 +1,5 @@
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path},
+    extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{self, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use tower_http::trace::{self, TraceLayer};
-use tracing::{error, info, Level};
+use tracing::{info, Level};
 
 use crate::config::CONFIG;
 use crate::core::errors::FileError;
@@ -27,7 +27,11 @@ const MAX_TEXT_FIELD_SIZE: usize = 64 * 1024;
 static UPLOAD_SEMAPHORE: Lazy<Semaphore> =
     Lazy::new(|| Semaphore::new(CONFIG.max_concurrent_uploads));
 
-async fn auth(req: Request<axum::body::Body>, next: Next) -> Result<Response, StatusCode> {
+async fn auth(
+    State(key): State<&'static str>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
     let auth_header = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -40,7 +44,7 @@ async fn auth(req: Request<axum::body::Body>, next: Next) -> Result<Response, St
     };
 
     let auth_header = auth_header.strip_prefix("Bearer ").unwrap_or(auth_header);
-    if !bool::from(auth_header.as_bytes().ct_eq(CONFIG.api_key.as_bytes())) {
+    if !bool::from(auth_header.as_bytes().ct_eq(key.as_bytes())) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -62,12 +66,18 @@ pub async fn get_router() -> Router {
         .layer(DefaultBodyLimit::max(
             CONFIG.max_upload_size + BODY_OVERHEAD,
         ))
-        .layer(middleware::from_fn(auth))
+        .layer(middleware::from_fn_with_state(
+            CONFIG.api_key.as_str(),
+            auth,
+        ))
         .layer(prometheus_layer);
 
     let metric_router = Router::new()
         .route("/metrics", get(|| async move { metric_handle.render() }))
-        .layer(middleware::from_fn(auth));
+        .layer(middleware::from_fn_with_state(
+            CONFIG.metrics_api_key.as_deref().unwrap_or(&CONFIG.api_key),
+            auth,
+        ));
 
     let health_router = Router::new().route("/health", get(health));
 
@@ -208,10 +218,7 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn download(Path((chat_id, message_id)): Path<(i64, i32)>) -> Result<Response, FileError> {
-    let (file, len) = match download_file(chat_id, message_id).await.map_err(|err| {
-        error!(%chat_id, %message_id, error = %err, "Failed to download file");
-        err
-    })? {
+    let (file, len) = match download_file(chat_id, message_id).await? {
         Some(file) => file,
         None => return Ok(StatusCode::NO_CONTENT.into_response()),
     };
