@@ -28,6 +28,9 @@ pub enum FileError {
     #[error("Bad request: {0}")]
     BadRequest(String),
 
+    #[error("Download source chat is not allowed")]
+    ForbiddenChat,
+
     /// Payload exceeds configured limits (HTTP 413).
     #[error("Payload too large: {0}")]
     TooLarge(String),
@@ -37,8 +40,8 @@ pub enum FileError {
     RateLimited(u64),
 
     /// A Telegram API error that we don't handle specifically.
-    #[error("Telegram API error: {0}")]
-    TelegramApi(RequestError),
+    #[error("Telegram Bot API returned an invalid response or failed")]
+    TelegramApi(&'static str),
 
     /// An I/O error (e.g., file not found on disk).
     #[error("I/O error: {0}")]
@@ -47,6 +50,17 @@ pub enum FileError {
     /// A system time error (e.g., from file metadata).
     #[error("System time error: {0}")]
     SystemTime(#[from] std::time::SystemTimeError),
+}
+
+pub(super) fn telegram_error_kind(err: &RequestError) -> &'static str {
+    match err {
+        RequestError::Api(_) => "api",
+        RequestError::MigrateToChatId(_) => "migrate_to_chat_id",
+        RequestError::RetryAfter(_) => "retry_after",
+        RequestError::Network(_) => "network",
+        RequestError::InvalidJson { .. } => "invalid_json",
+        RequestError::Io(_) => "io",
+    }
 }
 
 /// Returns true only if Telegram definitively says the message doesn't exist.
@@ -71,23 +85,25 @@ pub fn is_not_found_error(err: &RequestError) -> bool {
 impl From<RequestError> for FileError {
     fn from(err: RequestError) -> Self {
         if is_not_found_error(&err) {
-            return FileError::NotFound(err.to_string());
+            return FileError::NotFound("Telegram message does not exist".into());
         }
         match &err {
             RequestError::RetryAfter(secs) => FileError::RateLimited(secs.seconds() as u64),
-            RequestError::Network(e) if e.is_timeout() => FileError::Timeout(err.to_string()),
-            RequestError::Network(_) => FileError::Unavailable(err.to_string()),
+            RequestError::Network(e) if e.is_timeout() => {
+                FileError::Timeout("Telegram request timed out".into())
+            }
+            RequestError::Network(_) => FileError::Unavailable("Telegram network error".into()),
             RequestError::Api(teloxide::ApiError::Unknown(msg))
                 if msg.contains("wrong file_id") || msg.contains("temporarily unavailable") =>
             {
-                FileError::Unavailable(err.to_string())
+                FileError::Unavailable("Telegram file is unavailable".into())
             }
             RequestError::Api(
                 teloxide::ApiError::WrongFileId
                 | teloxide::ApiError::WrongFileIdOrUrl
                 | teloxide::ApiError::FileIdInvalid,
-            ) => FileError::Unavailable(err.to_string()),
-            _ => FileError::TelegramApi(err),
+            ) => FileError::Unavailable("Telegram file is unavailable".into()),
+            _ => FileError::TelegramApi(telegram_error_kind(&err)),
         }
     }
 }
@@ -106,6 +122,7 @@ impl IntoResponse for FileError {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string()).into_response()
             }
             FileError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()).into_response(),
+            FileError::ForbiddenChat => (StatusCode::FORBIDDEN, self.to_string()).into_response(),
             FileError::TooLarge(_) => {
                 (StatusCode::PAYLOAD_TOO_LARGE, self.to_string()).into_response()
             }
@@ -118,8 +135,8 @@ impl IntoResponse for FileError {
                 })),
             )
                 .into_response(),
-            FileError::TelegramApi(err) => {
-                tracing::error!("Telegram API error: {err}");
+            FileError::TelegramApi(kind) => {
+                tracing::error!(kind = *kind, "Telegram Bot API request failed");
                 (StatusCode::BAD_GATEWAY, self.to_string()).into_response()
             }
             FileError::Io(err) => {
@@ -162,6 +179,7 @@ mod tests {
             status(FileError::BadRequest("x".into())),
             StatusCode::BAD_REQUEST
         );
+        assert_eq!(status(FileError::ForbiddenChat), StatusCode::FORBIDDEN);
         assert_eq!(
             status(FileError::TooLarge("x".into())),
             StatusCode::PAYLOAD_TOO_LARGE
@@ -171,10 +189,28 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
-            status(FileError::TelegramApi(RequestError::Api(
-                ApiError::BotBlocked
-            ))),
+            status(RequestError::Api(ApiError::BotBlocked).into()),
             StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_json_is_redacted() {
+        let err = FileError::from(RequestError::InvalidJson {
+            source: serde_json::from_str::<serde_json::Value>("{")
+                .unwrap_err()
+                .into(),
+            raw: "private upstream data".into(),
+        });
+        assert!(matches!(err, FileError::TelegramApi("invalid_json")));
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            "Telegram Bot API returned an invalid response or failed"
         );
     }
 

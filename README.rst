@@ -8,9 +8,13 @@ Deployment requirements
 
 ``API_URL`` must point to a Telegram Bot API server running with ``--local``.
 Cloud ``api.telegram.org`` URLs are rejected at startup: downloads open the
-``getFile.file_path`` directly, rather than downloading it over HTTP. Mount the
-Bot API data volume into this service at the same absolute path (normally
-``/var/lib/telegram-bot-api``).
+``getFile.file_path`` from the shared filesystem instead of downloading it over
+HTTP. Mount the Bot API data volume at the same absolute path in both services.
+``BOT_API_DATA_DIR`` restricts downloads to this volume and defaults to
+``/var/lib/telegram-bot-api``. Set it if the mount uses a different path. Only
+regular files under that directory are served; relative paths, ``..``, and
+symlinks below the mount are not allowed. Downloads require Linux 5.6+ and a
+container seccomp policy that permits ``openat2``.
 
 The production image runs as UID/GID ``101:101`` (same as the ``telegram-bot-api`` user
 of the aiogram/telegram-bot-api image, which owns the shared volume). Shared files must be
@@ -45,6 +49,14 @@ repeats getFile and open once. Other filesystem failures are not retried.
 Authentication
 --------------
 
-Upload, download and ``/metrics`` require ``Authorization: Bearer <API_KEY>``
-or the legacy raw ``Authorization: <API_KEY>`` header. Configure monitoring
-scrapers accordingly. ``/health`` remains unauthenticated.
+Upload and download require ``Authorization: Bearer <API_KEY>`` or the legacy
+raw ``Authorization: <API_KEY>`` header. ``/metrics`` accepts the same header
+forms but uses ``METRICS_API_KEY`` when set; if unset, it falls back to
+``API_KEY``. Set a separate, non-empty key to give monitoring scrapers access
+without sharing the file API key. ``/health`` remains unauthenticated.
+
+Downloads are allowed only from ``TELEGRAM_CHAT_ID``, ``TELEGRAM_AUDIO_CHAT_ID``
+and any extra chat IDs explicitly configured in
+``TELEGRAM_DOWNLOAD_ALLOWED_CHAT_IDS`` (comma-separated signed integers, e.g.
+``-1001234567890,-1009876543210``). Unset or blank adds no chats. List any
+legacy source chats still needed before deploying; other sources return HTTP 403.
