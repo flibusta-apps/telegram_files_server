@@ -52,6 +52,18 @@ async fn auth(
 }
 
 pub async fn get_router() -> Router {
+    build_router(
+        CONFIG.max_upload_size,
+        &CONFIG.api_key,
+        CONFIG.metrics_api_key.as_deref().unwrap_or(&CONFIG.api_key),
+    )
+}
+
+fn build_router(
+    max_upload_size: usize,
+    api_key: &'static str,
+    metrics_key: &'static str,
+) -> Router {
     let (prometheus_layer, metric_handle) = PrometheusMetricLayer::pair();
 
     let app_router = Router::new()
@@ -63,21 +75,13 @@ pub async fn get_router() -> Router {
             "/api/v1/files/download_by_message/{chat_id}/{message_id}",
             get(download),
         )
-        .layer(DefaultBodyLimit::max(
-            CONFIG.max_upload_size + BODY_OVERHEAD,
-        ))
-        .layer(middleware::from_fn_with_state(
-            CONFIG.api_key.as_str(),
-            auth,
-        ))
+        .layer(DefaultBodyLimit::max(max_upload_size + BODY_OVERHEAD))
+        .layer(middleware::from_fn_with_state(api_key, auth))
         .layer(prometheus_layer);
 
     let metric_router = Router::new()
         .route("/metrics", get(|| async move { metric_handle.render() }))
-        .layer(middleware::from_fn_with_state(
-            CONFIG.metrics_api_key.as_deref().unwrap_or(&CONFIG.api_key),
-            auth,
-        ));
+        .layer(middleware::from_fn_with_state(metrics_key, auth));
 
     let health_router = Router::new().route("/health", get(health));
 
@@ -240,8 +244,56 @@ async fn download(Path((chat_id, message_id)): Path<(i64, i32)>) -> Result<Respo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Body, extract::FromRequest};
+    use axum::{
+        body::{to_bytes, Body},
+        extract::FromRequest,
+    };
     use bytes::Bytes;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn metrics_exports_http_request_counter() {
+        // This is the only test that builds the router and installs the recorder.
+        let app = build_router(1024, "api-key", "metrics-key");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/files/download_by_message/1/2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Auth rejects the instrumented request before any Telegram I/O.
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(http::header::AUTHORIZATION, "Bearer metrics-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let metrics = std::str::from_utf8(&body).unwrap();
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line.starts_with("axum_http_requests_total{")
+                    && line.contains(
+                        "endpoint=\"/api/v1/files/download_by_message/{chat_id}/{message_id}\""
+                    )
+                    && line.contains("method=\"GET\"")
+                    && line.contains("status=\"401\"")
+                    && line.ends_with("} 1")),
+            "missing HTTP request counter in:\n{metrics}"
+        );
+    }
 
     async fn stalled_multipart(prefix: &'static str) -> Multipart {
         let stream =
